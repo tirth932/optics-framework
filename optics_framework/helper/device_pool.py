@@ -43,6 +43,9 @@ _DEVICE_GONE = (Code.E0102.value, Code.E0106.value)
 _WRAPPED = (CaseKind.SETUP.value, CaseKind.TEARDOWN.value)
 _MEETING_KEYWORDS = frozenset({"wait_for_devices", "check_across_devices"})
 _STOP_CHECK_S = 0.5
+# How long a live sibling may delay another's next case while it has not yet taken its first under --split.
+# Past this from the sibling's start, the gate opens so a stuck connect cannot hold the run forever.
+_FIRST_TAKE_WAIT_S = 60.0
 
 
 class _Project(BaseRunner):
@@ -111,6 +114,10 @@ class _Device:
     # The code of its last failed test case: a failed suite setup's code is why it hands its cases back.
     failed_code: str = ""
     running: bool = False
+    # How many cases the pool has handed this device; used so a late start still opens its suite under --split.
+    cases_taken: int = 0
+    # Monotonic time when the worker process started; bounds how long others wait for its first TAKE.
+    started_at: float = 0.0
     meeting: Optional[Connection] = None
     finished: set[Optional[str]] = field(default_factory=set)
 
@@ -275,7 +282,8 @@ class _Pool:
         meet_theirs.close()
         # The device's end only: when this process ends, however it ends, the device reads the end of the pipe.
         stop_read.close()
-        self.devices[ours] = _Device(name, process, ours, stop_write, meeting=meet_ours)
+        self.devices[ours] = _Device(name, process, ours, stop_write, meeting=meet_ours,
+                                     started_at=time.monotonic())
 
     def _stop(self, signum: int, _frame: object) -> None:
         self._stops_seen += 1
@@ -411,11 +419,30 @@ class _Pool:
         if device.lost or self.stopping:
             return (Answer.LOST,)
         if queue:
+            # Under --split, a fast device must not drain the queue before a slower sibling's first TAKE: that sibling
+            # would get DONE with no suite, skip suite setup, and miss a failed-setup hand-back.
+            if self.split and device.cases_taken > 0 and self._awaiting_first_case(device):
+                return None
             device.assigned = self._take(queue, device)
+            if device.assigned is not None:
+                device.cases_taken += 1
             return None if device.assigned is None else (Answer.RUN, device.assigned)
         if self.split and any(other.assigned for other in self.devices.values()):
             return None
         return (Answer.DONE,)
+
+    def _awaiting_first_case(self, device: _Device) -> bool:
+        """True while another live device still has time to take its first case.
+
+        The wait is bounded by ``_FIRST_TAKE_WAIT_S`` from each sibling's start so a stuck connect cannot
+        block the queue forever; siblings that check in within the bound still get first-case preference.
+        """
+        now = time.monotonic()
+        return any(
+            other is not device and not other.lost and other.name not in self.stopped and other.cases_taken == 0
+            and now - other.started_at < _FIRST_TAKE_WAIT_S
+            for other in self.devices.values()
+        )
 
     def _take(self, queue: deque[str], device: _Device) -> Optional[str]:
         """The first queued case ``device`` is not ahead on; every case outside a repeat qualifies."""
